@@ -123,11 +123,18 @@ def main():
             fmt(p, text, align, ind, bold)
             first.addprevious(p._p)
         # разрыв страницы после титульного (если работа и так начинается с новой страницы — не нужен)
+        # разрыв ставим через pageBreakBefore у первого абзаца работы, а не отдельным абзацем:
+        # отдельный абзац не помещается на заполненный титульный и даёт пустую вторую страницу
         if not first.xpath(".//w:pageBreakBefore"):
-            br = doc.add_paragraph()
-            br.paragraph_format.space_after = Pt(0)
-            br.add_run().add_break(WD_BREAK.PAGE)
-            first.addprevious(br._p)
+            ppr = first.find(qn("w:pPr"))
+            if ppr is None:
+                ppr = OxmlElement("w:pPr"); first.insert(0, ppr)
+            pbb = OxmlElement("w:pageBreakBefore")
+            pstyle = ppr.find(qn("w:pStyle"))
+            if pstyle is not None:
+                pstyle.addnext(pbb)
+            else:
+                ppr.insert(0, pbb)
         set_title_pg(doc.sections[0])
         out = a.out or a.into
     else:
