@@ -13,14 +13,16 @@ spec.json:
     {"title": "Написать программу, которая ...",  # после жирного «Задание N.»
      "code": "путь/к/файлу.cpp",
      "image": "путь/к/скрину.png",               # можно null — тогда без рисунка
-     "caption": "Консольное приложение с ...",    # → «Рис. N ...» курсив 12, по центру
+     "caption": "Консольное приложение с ...",    # → «Рис. N ...» 12, по центру, НЕ курсив
      "result": "Мы научились писать программу, которая ..."}   # → «Результат: ...»
   ]
 }
 Формат образца: Times New Roman 14, по ширине, одинарный интервал, поля 30/15/20/20 мм,
 код — обычным Times New Roman 14 по строке на абзац, без рамок и подсветки.
+Однобуквенные слова в конце строки скрипт сам переносит разрывом строки (Shift+Enter), см. fix_hanging.
+'\n' в title/result/caption — ручной разрыв строки.
 """
-import json, os, re, shutil, sys, tempfile, zipfile
+import json, os, re, shutil, subprocess, sys, tempfile, zipfile
 from xml.sax.saxutils import escape
 from PIL import Image
 
@@ -32,7 +34,11 @@ def rpr(b=False, i=False, sz=28, en=False):
             + f'<w:sz w:val="{sz}"/><w:szCs w:val="{sz}"/>' + ('<w:lang w:val="en-US"/>' if en else '') + '</w:rPr>')
 
 def run(t, **k):
-    return f'<w:r>{rpr(**k)}<w:t xml:space="preserve">{escape(t)}</w:t></w:r>' if t else ''
+    """'\n' в тексте = разрыв строки <w:br/> (Shift+Enter в Word)."""
+    if not t:
+        return ''
+    parts = [f'<w:t xml:space="preserve">{escape(x)}</w:t>' if x else '' for x in t.split('\n')]
+    return f'<w:r>{rpr(**k)}' + '<w:br/>'.join(parts) + '</w:r>'
 
 def para(runs='', jc='both', ind='', **k):
     return f'<w:p><w:pPr>{ind}<w:jc w:val="{jc}"/>{rpr(**k)}</w:pPr>{runs}</w:p>'
@@ -53,11 +59,7 @@ def picture(rid, n, path):
             '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic>'
             '</wp:inline></w:drawing></w:r></w:p>')
 
-def main():
-    spec = json.load(open(sys.argv[1], encoding='utf-8'))
-    out = sys.argv[2]
-    tpl = sys.argv[3] if len(sys.argv) > 3 else os.path.join(HERE, '..', 'assets', 'report-sample.docx')
-    base = os.path.dirname(os.path.abspath(sys.argv[1]))
+def build(spec, out, tpl, base):
     tmp = tempfile.mkdtemp()
     zipfile.ZipFile(tpl).extractall(tmp)
     media = os.path.join(tmp, 'word', 'media')
@@ -87,8 +89,8 @@ def main():
                 f'<Relationship Id="{rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
                 f'Target="media/image{pic}.png"/></Relationships>')
             body.append(picture(rid, pic, os.path.join(media, f'image{pic}.png')))
-            body.append(para(run(f'Рис. {pic} ' + t['caption'], i=True, sz=24), jc='center', i=True, sz=24))
-            body.append(para(jc='center', i=True))
+            body.append(para(run(f'Рис. {pic} ' + t['caption'], sz=24), jc='center', sz=24))   # подпись НЕ курсивом
+            body.append(para(jc='center'))
         body.append(para(run('Результат: ' + t['result'])))
         body.append(para())
     open(relp, 'w', encoding='utf-8').write(rels)
@@ -100,7 +102,61 @@ def main():
         for root, _, files in os.walk(tmp):
             for f in files:
                 full = os.path.join(root, f); z.write(full, os.path.relpath(full, tmp))
-    shutil.rmtree(tmp); print(out)
+    shutil.rmtree(tmp)
+
+# Однобуквенные слова (с, и, а, в, к, о, у, я…) не должны висеть в конце строки:
+# пользователь переносит их на новую строку через Shift+Enter. Делаем так же:
+# собираем PDF (LibreOffice, Liberation Serif = метрики Times New Roman), ищем строки,
+# которые кончаются одной буквой, и ставим '\n' (<w:br/>) перед этой буквой в тексте.
+SHORT = re.compile(r'(?:^|\s)([А-Яа-яЁёA-Za-z])$')
+FIELDS = ('title', 'result', 'caption')
+
+def pdf_lines(docx):
+    tmp = tempfile.mkdtemp()
+    subprocess.run(['soffice', '--headless', '--convert-to', 'pdf', '--outdir', tmp, docx],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    pdf = os.path.join(tmp, os.path.splitext(os.path.basename(docx))[0] + '.pdf')
+    txt = subprocess.run(['pdftotext', pdf, '-'], capture_output=True, text=True, check=True).stdout
+    shutil.rmtree(tmp)
+    return [l.strip() for l in txt.split('\n')]
+
+def fix_hanging(spec, lines):
+    changed = False
+    for i, line in enumerate(lines[:-1]):
+        if not SHORT.search(line) or not lines[i + 1]:
+            continue
+        nxt = lines[i + 1].split()[0]
+        words = line.split()[-5:]                     # хвост строки (без «Задание N.», «Рис. N» в начале)
+        while words:
+            tail = ' '.join(words)
+            hit = None
+            for t in spec['tasks']:
+                for f in FIELDS:
+                    v = t.get(f) or ''
+                    k = v.replace('\n', ' ').find(tail + ' ' + nxt)
+                    if k >= 0:
+                        hit = (t, f, v, k + len(tail) - 1)   # позиция одиночной буквы
+                        break
+                if hit: break
+            if hit:
+                t, f, v, pos = hit
+                if pos > 0 and v[pos - 1] == ' ':
+                    t[f] = v[:pos - 1] + '\n' + v[pos:]   # пробел перед буквой -> разрыв строки
+                    changed = True
+                break
+            words = words[1:]
+    return changed
+
+def main():
+    spec = json.load(open(sys.argv[1], encoding='utf-8'))
+    out = sys.argv[2]
+    tpl = sys.argv[3] if len(sys.argv) > 3 else os.path.join(HERE, '..', 'assets', 'report-sample.docx')
+    base = os.path.dirname(os.path.abspath(sys.argv[1]))
+    for _ in range(6):
+        build(spec, out, tpl, base)
+        if not shutil.which('soffice') or not fix_hanging(spec, pdf_lines(out)):
+            break
+    print(out)
 
 if __name__ == '__main__':
     main()
